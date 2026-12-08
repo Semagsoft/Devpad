@@ -14,8 +14,10 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QStyleHints>
+#include <QTimer>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 
@@ -1067,6 +1069,11 @@ static bool systemIsDarkImpl()
 
 static bool s_systemDarkCached = false;
 static bool s_systemDarkValue = false;
+static std::chrono::steady_clock::time_point s_systemDarkCacheTime;
+
+// Re-check the system theme at least this often, so that Qt platform themes
+// (e.g. qtengine) which don't emit colorSchemeChanged still get picked up.
+static constexpr int kSystemThemeCacheSeconds = 5;
 
 static PaletteChangeFilter* s_paletteFilter = nullptr;
 
@@ -1077,6 +1084,7 @@ PaletteChangeFilter::PaletteChangeFilter(QObject* parent) : QObject(parent)
 void PaletteChangeFilter::onSystemThemeChanged()
 {
     s_systemDarkCached = false;
+    s_systemDarkCacheTime = std::chrono::steady_clock::now();
     emit systemThemeChanged();
 }
 
@@ -1084,21 +1092,35 @@ void PaletteChangeFilter::onSystemThemeChanged()
 void PaletteChangeFilter::onPortalSettingChanged(const QString& nameSpace, const QString& key, const QDBusVariant& /*value*/)
 {
     if (nameSpace == QStringLiteral("org.freedesktop.appearance") && key == QStringLiteral("color-scheme"))
+    {
         s_systemDarkCached = false;
+        s_systemDarkCacheTime = std::chrono::steady_clock::now();
+    }
 }
 #endif
 
 bool PaletteChangeFilter::eventFilter(QObject* obj, QEvent* event)
 {
     if (event->type() == QEvent::ApplicationPaletteChange)
+    {
         s_systemDarkCached = false;
+        s_systemDarkCacheTime = std::chrono::steady_clock::now();
+    }
     return QObject::eventFilter(obj, event);
 }
+
+void initThemeSystem();
+PaletteChangeFilter* systemThemeChangeFilter();
+
+// systemIsDark() is defined below; forward-declared so initThemeSystem's timer
+// can call it.
+static bool systemIsDark();
 
 void initThemeSystem()
 {
     s_systemDarkValue = systemIsDarkImpl();
     s_systemDarkCached = true;
+    s_systemDarkCacheTime = std::chrono::steady_clock::now();
     if (!s_paletteFilter)
         s_paletteFilter = new PaletteChangeFilter(qApp);
     static bool s_watcherInstalled = false;
@@ -1118,6 +1140,12 @@ void initThemeSystem()
                                               QStringLiteral("org.freedesktop.portal.Settings"), QStringLiteral("SettingChanged"), s_paletteFilter,
                                               SLOT(onPortalSettingChanged(QString, QString, QDBusVariant)));
 #endif
+        // Qt platform themes such as qtengine do not emit colorSchemeChanged.
+        // Poll periodically so system theme switches are picked up even when
+        // Devpad is idle and systemIsDark() is not otherwise called.
+        static QTimer s_systemThemeTimer;
+        QObject::connect(&s_systemThemeTimer, &QTimer::timeout, []() { (void)systemIsDark(); });
+        s_systemThemeTimer.start(kSystemThemeCacheSeconds * 1000);
     }
     else if (qApp)
     {
@@ -1132,10 +1160,18 @@ PaletteChangeFilter* systemThemeChangeFilter()
 
 static bool systemIsDark()
 {
-    if (!s_systemDarkCached)
+    auto now = std::chrono::steady_clock::now();
+    if (!s_systemDarkCached ||
+        std::chrono::duration_cast<std::chrono::seconds>(now - s_systemDarkCacheTime).count() >=
+            kSystemThemeCacheSeconds)
     {
-        s_systemDarkValue = systemIsDarkImpl();
+        bool newValue = systemIsDarkImpl();
+        bool changed = s_systemDarkCached && newValue != s_systemDarkValue;
+        s_systemDarkValue = newValue;
         s_systemDarkCached = true;
+        s_systemDarkCacheTime = now;
+        if (changed && s_paletteFilter)
+            s_paletteFilter->onSystemThemeChanged();
     }
     return s_systemDarkValue;
 }
@@ -1311,5 +1347,7 @@ bool isSystemTheme(ThemeId themeId)
 
 bool prefersNativeStyling(ThemeId themeId)
 {
-    return themeId == ThemeId::System;
+    if (themeId == ThemeId::System)
+        return !systemIsDark();  // Dark system → Devpad QSS; Light system → native
+    return false;
 }
